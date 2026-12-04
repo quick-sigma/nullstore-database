@@ -2,12 +2,25 @@
 
 ## Orden de aplicación
 
+Base (issues #1/#2):
+
 ```bash
 psql -v ON_ERROR_STOP=1 -1 -f schemas/products.sql
 ```
 
-`schema/products.sql` es la fuente canónica del catálogo y las métricas. Se
-puede aplicar sobre una base vacía o reaplicar de forma idempotente en desarrollo.
+Índices de catálogo (issue #4):
+
+```bash
+psql -v ON_ERROR_STOP=1 -1 -f migrations/0004_catalog_indexes.sql
+```
+
+En una base existente solo se aplica `0004`; no se vuelve a ejecutar la base.
+En producción, los `CREATE INDEX` van con `CONCURRENTLY` fuera de transacción.
+Si un `CONCURRENTLY` falla puede dejar un índice `INVALID`: `DROP INDEX` y
+reintentar. Ver `migrations/README.md`.
+
+`schemas/products.sql` es la base canónica de #1/#2; los issues posteriores se
+añaden como migraciones separadas.
 
 Los permisos por servicio son un paso separado, solo cuando existan los roles
 `storefront`, `checkout` y `analytics`:
@@ -29,6 +42,64 @@ fallback del sistema operativo descrito en `jobs/README.md`.
 - Trigger `products_notify_catalog` (`pg_notify('catalog_changed', ...)`) e
   índice `products_updated_at_idx` para el poll por watermark.
 
+### Índices y búsqueda full-text
+
+Los índices de catálogo viven en `migrations/0004_catalog_indexes.sql` y están
+probados en `bench/` (200k filas, `EXPLAIN ANALYZE` y auditoría de uso).
+
+- Catálogo público: `products_catalog_idx (published_at DESC, id DESC)`,
+  `products_category_published_idx`, `products_brand_published_idx` y
+  `products_price_idx`, con `WHERE deleted_at IS NULL AND status = 'active'`.
+  Los predicados constantes van en el `WHERE`, no en la clave. `id DESC` es el
+  desempate estable para keyset pagination.
+- `products_created_at_idx` es para admin/imports que ordenan por fecha de alta
+  e incluyen borrados. Las novedades públicas usan `id DESC` (UUIDv7) y el PK;
+  no se duplica ese índice.
+- `products_deleted_at_idx` parcial `WHERE deleted_at IS NOT NULL`.
+- `products_updated_at_idx` cubre `ORDER BY updated_at DESC` con backward scan.
+- Full-text: `products_search_vector_gin_idx` parcial `WHERE deleted_at IS NULL`.
+- Facetas: `products_attributes_gin_idx` con `jsonb_path_ops`, parcial. Las
+  facetas usan `@>`; si se necesitan `?`/`?|`/`?&`, cambiar a `jsonb_ops`.
+- Ranking: `product_metrics_views_idx`, `product_metrics_cart_idx` y
+  `product_metrics_activity_idx` (este último parcial
+  `WHERE last_activity_at IS NOT NULL`). Evidencia en
+  `bench/plans/explain.txt`. Si la cabeza del ranking acumula drafts/borrados,
+  la solución es una vista materializada (spec v2 §D.2), no otro índice.
+- `rating_avg` es VIRTUAL y no se puede indexar. Para ordenar por rating,
+  indexar una expresión sobre `rating_sum`/`rating_count` (no sobre la columna
+  generada), o añadir un `rating_score` STORED en una migración futura.
+- `products` usa `fillfactor = 100`: con ~13 índices HOT está muerto y reservar
+  el 10 % no compra nada. El HOT que importa está en `product_metric_daily` y
+  en `product_inventory` cuando llegue.
+- En una base viva, `CREATE INDEX CONCURRENTLY` fuera de transacción; si falla,
+  puede dejar el índice `INVALID`: `DROP INDEX` y reintentar.
+
+Publicación programada: `status = 'active'` permite `published_at` futuro. Las
+consultas públicas añaden `published_at <= now()`; el índice parcial no puede
+incluir `now()` (no es inmutable), pero el índice sobre `published_at` resuelve
+el rango.
+
+Búsqueda: para recencia usar `ORDER BY published_at DESC, id DESC`; para
+relevancia usar `ts_rank(...) DESC, published_at DESC`. El primer caso puede
+usar el índice de catálogo y filtrar en el heap para términos amplios; el
+segundo usa GIN. Ejemplo:
+
+```sql
+SELECT id, slug, name
+FROM products
+WHERE search_vector @@ websearch_to_tsquery('spanish', 'camiseta')
+  AND status = 'active'
+  AND deleted_at IS NULL
+ORDER BY ts_rank(search_vector, websearch_to_tsquery('spanish', 'camiseta')) DESC,
+         published_at DESC
+LIMIT 20;
+```
+
+Auditoría: `bench/index_audit.sql`; regla `idx_scan = 0` tras la suite ⇒
+eliminar, salvo PK/UNIQUE que existen por integridad. Convención: `*_at` es un
+instante de negocio (`created_at`, `published_at`, `last_viewed_at`);
+`computed_at` es el instante de cálculo del rollup.
+
 ### Contrato del listener de caché
 
 1. `LISTEN catalog_changed` e invalidar por `id`/`slug`.
@@ -42,9 +113,15 @@ la red de seguridad.
 ## Decisiones
 
 - **Sin bus externo:** contadores, rollups y retención viven en PostgreSQL.
-- **`rating_avg` VIRTUAL:** no se indexa; filtrar por rating requiere índice
-  sobre la expresión o sobre `rating_sum`/`rating_count`.
-- **`search_vector` STORED:** sí se indexa con GIN (issue #4).
+- **`rating_avg` VIRTUAL:** no se indexa. Para ordenar por rating, usar un
+  índice de expresión sobre las columnas base `rating_sum`/`rating_count`
+  (nunca sobre la columna generada), o añadir un `rating_score` STORED
+  bayesiano en otra migración.
+- **`search_vector` STORED:** se indexa con GIN (`products_search_vector_gin_idx`).
+- **Presupuesto de índices:** `products` es una tabla de escritura fría; se
+  acepta perder HOT a cambio de lecturas de catálogo. `fillfactor = 100` evita
+  reservar espacio que HOT no usaría; el HOT de `product_metric_daily`/
+  `product_inventory` es el que se protege.
 - **`product_metrics.computed_at`** reemplaza al `updated_at` de la v1. El rollup
   lo escribe; no hay trigger de `updated_at` en métricas.
 - **Día de negocio UTC** por defecto. Cambiar `metric_day()` después desalinea
