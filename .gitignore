@@ -1,0 +1,5 @@
+# Backups y secretos locales
+*.dump
+*.sql.gz
+.env
+.env.*
