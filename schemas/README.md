@@ -14,7 +14,20 @@ psql -v ON_ERROR_STOP=1 -1 -f schemas/products.sql
 psql -v ON_ERROR_STOP=1 -1 -f migrations/0004_catalog_indexes.sql
 ```
 
-En una base existente solo se aplica `0004`; no se vuelve a ejecutar la base.
+Tablas relacionadas del catálogo (issue #5a):
+
+```bash
+psql -v ON_ERROR_STOP=1 -1 -f migrations/0005_catalog_relations.sql
+```
+
+Pruebas de la migración (transacción con ROLLBACK):
+
+```bash
+psql -v ON_ERROR_STOP=1 -f tests/0005_catalog_relations.sql
+```
+
+En una base existente solo se aplican las migraciones pendientes; no se vuelve
+a ejecutar la base.
 En producción, los `CREATE INDEX` van con `CONCURRENTLY` fuera de transacción.
 Si un `CONCURRENTLY` falla puede dejar un índice `INVALID`: `DROP INDEX` y
 reintentar. Ver `migrations/README.md`.
@@ -41,6 +54,37 @@ fallback del sistema operativo descrito en `jobs/README.md`.
 - `metric_day()`, `run_metrics_rollup()`, `run_metrics_retention()`.
 - Trigger `products_notify_catalog` (`pg_notify('catalog_changed', ...)`) e
   índice `products_updated_at_idx` para el poll por watermark.
+- `categories`, `brands`, `tags`, `product_categories`, `product_tags`,
+  `product_images` y `product_revisions` (migración `0005`).
+
+### Catálogo relacional
+
+- `categories` usa soft delete (`deleted_at`) y `parent_id` con
+  `ON DELETE SET NULL`; el check solo impide auto-padre.
+- `brands` y `tags` son hard delete; `products.brand_id` queda en `NULL` y
+  `product_tags` cae en cascada.
+- `product_categories` es la fuente de verdad de la pertenencia, incluida la
+  primaria (`is_primary` + índice único parcial). `products.category_id` es una
+  **caché** mantenida por `product_categories_sync_primary` para filtros
+  rápidos; la API debe escribir la primaria en `product_categories`, no
+  directamente en `products.category_id`.
+- **Contrato de primaria:** el único parcial es inmediato, no `DEFERRABLE`.
+  Para reasignar, primero desmarcar la primaria actual y luego marcar la nueva,
+  en una transacción. Aplica igual a `product_images.is_primary`.
+- `product_images` permite una sola imagen primaria por producto (índice único
+  parcial); dimensiones desconocidas `NULL`, informadas `> 0`.
+- `product_revisions` es append-only, usa `bigserial`, `snapshot` debe ser un
+  objeto JSON y `changed_fields` no puede estar vacío ni contener `NULL`.
+- `products.category_id` y `products.brand_id` ya tienen FK con
+  `ON DELETE SET NULL`.
+- Los triggers de `updated_at` de categorías/marcas y los de relaciones
+  (`product_images`, `product_categories`, `product_tags`) se añaden en
+  `0006_catalog_triggers.sql` (#3).
+- `categories_parent_check` solo bloquea la auto-referencia; los ciclos
+  profundos se validan con consulta recursiva en la aplicación.
+- Variantes e inventario quedan en #10, bloqueados por D1.
+
+Decisiones y trade-offs completos: `docs/adr/0005-catalog-relations.md`.
 
 ### Índices y búsqueda full-text
 
@@ -132,7 +176,8 @@ la red de seguridad.
 ## Diferido por D1 (variantes)
 
 D1 sigue bloqueante: `product_inventory` puede referenciar `product_id` o
-`variant_id`. Por eso no se incluyen todavía:
+`variant_id`. El alcance detallado de variantes/inventario vive en **#10**. Por
+eso no se incluyen todavía:
 
 - `product_inventory` y su columna `available` VIRTUAL.
 - `product_stock_movements`, `reconciliation_findings` y
