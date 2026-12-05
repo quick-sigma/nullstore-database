@@ -1,0 +1,21 @@
+      tabla      |             indice              | idx_scan | tamano  
+-----------------+---------------------------------+----------+---------
+ product_metrics | product_metrics_activity_idx    |        1 | 3976 kB
+ product_metrics | product_metrics_views_idx       |        1 | 3312 kB
+ product_metrics | product_metrics_cart_idx        |        1 | 1568 kB
+ product_metrics | product_metrics_pkey            |        6 | 6184 kB
+ products        | products_barcode_uidx           |        0 | 6184 kB
+ products        | products_sku_uidx               |        0 | 6184 kB
+ products        | products_slug_active_uidx       |        1 | 9936 kB
+ products        | products_category_published_idx |        1 | 9792 kB
+ products        | products_brand_published_idx    |        1 | 9792 kB
+ products        | products_price_idx              |        1 | 6736 kB
+ products        | products_updated_at_idx         |        1 | 1816 kB
+ products        | products_created_at_idx         |        1 | 1480 kB
+ products        | products_attributes_gin_idx     |        1 | 880 kB
+ products        | products_deleted_at_idx         |        1 | 88 kB
+ products        | products_search_vector_gin_idx  |        2 | 12 MB
+ products        | products_catalog_idx            |        2 | 6744 kB
+ products        | products_pkey                   |   200077 | 6184 kB
+(17 rows)
+
