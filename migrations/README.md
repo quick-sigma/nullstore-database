@@ -36,6 +36,10 @@ En una base existente solo se aplica `0004`; no se vuelve a ejecutar la base.
 |---|---|---|
 | `schemas/products.sql` | #1, #2 | Tabla `products`, métricas, triggers base |
 | `0004_catalog_indexes.sql` | #4 | Índices de catálogo, GIN, ranking y fillfactor |
+| `0005_catalog_relations.sql` | #5a | Categorías, marcas, tags, relaciones, imágenes y revisiones |
 
-Las tablas relacionadas (#5a) y los triggers de relaciones (#3) tendrán sus
-propias migraciones.
+Pruebas de `0005`: `psql "$DATABASE_URL" -f tests/0005_catalog_relations.sql`
+(usa una transacción con `ROLLBACK`).
+
+Las variantes e inventario (#10), los triggers de relaciones (#3, `0006`) y la
+analítica (#6) tendrán sus propias migraciones.
