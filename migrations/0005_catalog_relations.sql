@@ -109,6 +109,11 @@ CREATE UNIQUE INDEX product_categories_primary_uidx
     ON product_categories (product_id)
     WHERE is_primary;
 
+-- Índice único inmediato (no DEFERRABLE). Para reasignar la primaria:
+--   1) UPDATE ... SET is_primary = false WHERE ...actual;
+--   2) UPDATE/INSERT ... SET is_primary = true WHERE ...nueva;
+-- dentro de la misma transacción. Intentar activar la nueva antes de
+-- desmarcar la actual produce unique_violation.
 CREATE INDEX product_categories_category_idx
     ON product_categories (category_id);
 
@@ -140,8 +145,9 @@ CREATE TABLE product_images (
     created_at timestamptz NOT NULL DEFAULT now(),
 
     CONSTRAINT product_images_url_check CHECK (btrim(url) <> ''),
-    CONSTRAINT product_images_width_check CHECK (width_px IS NULL OR width_px >= 0),
-    CONSTRAINT product_images_height_check CHECK (height_px IS NULL OR height_px >= 0),
+    -- NULL = dimensión desconocida; si se informa, debe ser positiva.
+    CONSTRAINT product_images_width_check CHECK (width_px IS NULL OR width_px > 0),
+    CONSTRAINT product_images_height_check CHECK (height_px IS NULL OR height_px > 0),
     CONSTRAINT product_images_position_check CHECK (position >= 0),
     CONSTRAINT product_images_mime_check CHECK (
         mime_type IS NULL OR mime_type ~ '^image/'
@@ -152,6 +158,8 @@ CREATE UNIQUE INDEX product_images_primary_uidx
     ON product_images (product_id)
     WHERE is_primary;
 
+-- Igual que product_categories: para promover otra imagen primaria, primero
+-- desmarcar la actual y luego marcar la nueva, en una transacción.
 CREATE INDEX product_images_product_position_idx
     ON product_images (product_id, position);
 
@@ -162,9 +170,16 @@ CREATE TABLE product_revisions (
     id bigserial PRIMARY KEY,
     product_id uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
     snapshot jsonb NOT NULL,
-    changed_fields text[] NOT NULL DEFAULT '{}',
+    changed_fields text[] NOT NULL,
     edited_by uuid,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT product_revisions_snapshot_check
+        CHECK (jsonb_typeof(snapshot) = 'object'),
+    CONSTRAINT product_revisions_changed_fields_check CHECK (
+        cardinality(changed_fields) > 0
+        AND array_position(changed_fields, NULL::text) IS NULL
+    )
 );
 
 CREATE INDEX product_revisions_product_created_idx
@@ -193,23 +208,39 @@ AS $$
 BEGIN
     IF TG_OP = 'UPDATE'
        AND OLD.product_id IS DISTINCT FROM NEW.product_id THEN
-        UPDATE public.products p
-        SET category_id = (
-            SELECT pc.category_id
-            FROM public.product_categories pc
-            WHERE pc.product_id = p.id AND pc.is_primary
-            LIMIT 1
+        WITH target AS (
+            SELECT p.id,
+                   (
+                       SELECT pc.category_id
+                       FROM public.product_categories pc
+                       WHERE pc.product_id = p.id AND pc.is_primary
+                       LIMIT 1
+                   ) AS new_category_id
+            FROM public.products p
+            WHERE p.id IN (OLD.product_id, NEW.product_id)
         )
-        WHERE p.id IN (OLD.product_id, NEW.product_id);
+        UPDATE public.products p
+        SET category_id = target.new_category_id
+        FROM target
+        WHERE p.id = target.id
+          AND p.category_id IS DISTINCT FROM target.new_category_id;
     ELSE
-        UPDATE public.products p
-        SET category_id = (
-            SELECT pc.category_id
-            FROM public.product_categories pc
-            WHERE pc.product_id = p.id AND pc.is_primary
-            LIMIT 1
+        WITH target AS (
+            SELECT p.id,
+                   (
+                       SELECT pc.category_id
+                       FROM public.product_categories pc
+                       WHERE pc.product_id = p.id AND pc.is_primary
+                       LIMIT 1
+                   ) AS new_category_id
+            FROM public.products p
+            WHERE p.id = coalesce(NEW.product_id, OLD.product_id)
         )
-        WHERE p.id = coalesce(NEW.product_id, OLD.product_id);
+        UPDATE public.products p
+        SET category_id = target.new_category_id
+        FROM target
+        WHERE p.id = target.id
+          AND p.category_id IS DISTINCT FROM target.new_category_id;
     END IF;
 
     RETURN NULL;

@@ -16,16 +16,20 @@ DECLARE
     v_product2 uuid;
     v_category uuid;
     v_category2 uuid;
+    v_category3 uuid;
     v_parent uuid;
     v_child uuid;
     v_brand uuid;
     v_tag uuid;
+    v_tag2 uuid;
     v_image uuid;
     v_value uuid;
+    v_updated timestamptz;
+    v_updated2 timestamptz;
     v_count integer;
 BEGIN
     -- ------------------------------------------------------------------
-    -- Slugs y checks básicos
+    -- Checks básicos de categorías
     -- ------------------------------------------------------------------
     BEGIN
         INSERT INTO categories (name, slug) VALUES ('Inválida', 'Upper-Case');
@@ -42,8 +46,15 @@ BEGIN
     EXCEPTION WHEN check_violation THEN NULL;
     END;
 
+    BEGIN
+        INSERT INTO categories (name, slug, position)
+        VALUES ('Posición inválida', 'posicion-invalida', -1);
+        RAISE EXCEPTION 'Se esperaba un error de posición negativa';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
     -- ------------------------------------------------------------------
-    -- Categorías: parent, slug reutilizable tras soft delete
+    -- Categorías: parent, soft delete y reutilización de slug
     -- ------------------------------------------------------------------
     INSERT INTO categories (name, slug) VALUES ('Padre', 'padre')
     RETURNING id INTO v_parent;
@@ -63,11 +74,15 @@ BEGIN
     INSERT INTO categories (name, slug) VALUES ('Reutilizada', 'reutilizable')
     RETURNING id INTO v_category2;
 
+    INSERT INTO categories (name, slug) VALUES ('Categoría 3', 'categoria-3')
+    RETURNING id INTO v_category3;
+
     -- ------------------------------------------------------------------
-    -- Marca y tag
+    -- Marca y tags
     -- ------------------------------------------------------------------
     INSERT INTO brands (name, slug) VALUES ('Marca', 'marca') RETURNING id INTO v_brand;
     INSERT INTO tags (name, slug) VALUES ('Tag', 'tag') RETURNING id INTO v_tag;
+    INSERT INTO tags (name, slug) VALUES ('Tag 2', 'tag-2') RETURNING id INTO v_tag2;
 
     BEGIN
         INSERT INTO brands (name, slug) VALUES ('Duplicada', 'marca');
@@ -76,7 +91,7 @@ BEGIN
     END;
 
     -- ------------------------------------------------------------------
-    -- Producto + categoría primaria
+    -- Producto 1 + categoría primaria
     -- ------------------------------------------------------------------
     INSERT INTO products (slug, name, price_cents, brand_id)
     VALUES ('catalog-test', 'Producto de prueba', 1000, v_brand)
@@ -90,29 +105,54 @@ BEGIN
         RAISE EXCEPTION 'La categoría primaria no se sincronizó';
     END IF;
 
+    -- Segunda primaria: debe fallar por el único parcial.
     BEGIN
         INSERT INTO product_categories (product_id, category_id, is_primary)
-        VALUES (v_product, v_category, true);
+        VALUES (v_product, v_category3, true);
         RAISE EXCEPTION 'Se esperaba una segunda categoría primaria';
     EXCEPTION WHEN unique_violation THEN NULL;
     END;
 
-    -- Cambiar la primaria: primero quitar la actual, luego marcar la nueva.
+    -- Membresía no primaria: no debe cambiar la caché ni updated_at.
+    SELECT updated_at INTO v_updated FROM products WHERE id = v_product;
+    INSERT INTO product_categories (product_id, category_id, is_primary)
+    VALUES (v_product, v_category3, false);
+
+    SELECT category_id INTO v_value FROM products WHERE id = v_product;
+    IF v_value IS DISTINCT FROM v_category2 THEN
+        RAISE EXCEPTION 'Una membresía no primaria no debe cambiar la caché';
+    END IF;
+
+    SELECT updated_at INTO v_updated2 FROM products WHERE id = v_product;
+    IF v_updated2 IS DISTINCT FROM v_updated THEN
+        RAISE EXCEPTION 'Una membresía no primaria no debe tocar updated_at';
+    END IF;
+
+    -- PK compuesta: duplicar la misma relación debe fallar.
+    BEGIN
+        INSERT INTO product_categories (product_id, category_id, is_primary)
+        VALUES (v_product, v_category2, false);
+        RAISE EXCEPTION 'Se esperaba PK duplicada en product_categories';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+
+    -- Cambiar la primaria: primero desmarcar la actual, luego marcar la nueva.
     UPDATE product_categories
     SET is_primary = false
     WHERE product_id = v_product AND category_id = v_category2;
 
-    INSERT INTO product_categories (product_id, category_id, is_primary)
-    VALUES (v_product, v_category, true);
+    UPDATE product_categories
+    SET is_primary = true
+    WHERE product_id = v_product AND category_id = v_category3;
 
     SELECT category_id INTO v_value FROM products WHERE id = v_product;
-    IF v_value IS DISTINCT FROM v_category THEN
+    IF v_value IS DISTINCT FROM v_category3 THEN
         RAISE EXCEPTION 'La nueva categoría primaria no se sincronizó';
     END IF;
 
     -- Borrar la primaria deja la caché en NULL.
     DELETE FROM product_categories
-    WHERE product_id = v_product AND category_id = v_category;
+    WHERE product_id = v_product AND category_id = v_category3;
 
     SELECT category_id INTO v_value FROM products WHERE id = v_product;
     IF v_value IS NOT NULL THEN
@@ -120,7 +160,33 @@ BEGIN
     END IF;
 
     -- ------------------------------------------------------------------
-    -- Imágenes: una primaria, cascada al borrar producto
+    -- Cambio de product_id: la caché debe actualizarse en ambos productos
+    -- ------------------------------------------------------------------
+    -- La fila category2 sigue existiendo como no primaria; reactivarla.
+    UPDATE product_categories
+    SET is_primary = true
+    WHERE product_id = v_product AND category_id = v_category2;
+
+    INSERT INTO products (slug, name, price_cents)
+    VALUES ('catalog-test-2', 'Producto 2', 2000)
+    RETURNING id INTO v_product2;
+
+    UPDATE product_categories
+    SET product_id = v_product2
+    WHERE product_id = v_product AND category_id = v_category2;
+
+    SELECT category_id INTO v_value FROM products WHERE id = v_product;
+    IF v_value IS NOT NULL THEN
+        RAISE EXCEPTION 'El producto viejo debería quedar sin categoría';
+    END IF;
+
+    SELECT category_id INTO v_value FROM products WHERE id = v_product2;
+    IF v_value IS DISTINCT FROM v_category2 THEN
+        RAISE EXCEPTION 'El producto nuevo debería recibir la categoría primaria';
+    END IF;
+
+    -- ------------------------------------------------------------------
+    -- Imágenes: una primaria y checks de URL/posición/dimensiones/MIME
     -- ------------------------------------------------------------------
     INSERT INTO product_images (product_id, url, mime_type, is_primary)
     VALUES (v_product, 'https://example.com/a.jpg', 'image/jpeg', true)
@@ -133,20 +199,104 @@ BEGIN
     EXCEPTION WHEN unique_violation THEN NULL;
     END;
 
+    BEGIN
+        INSERT INTO product_images (product_id, url)
+        VALUES (v_product, '   ');
+        RAISE EXCEPTION 'Se esperaba un error de URL vacía';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    BEGIN
+        INSERT INTO product_images (product_id, url, position)
+        VALUES (v_product, 'https://example.com/c.jpg', -1);
+        RAISE EXCEPTION 'Se esperaba un error de posición negativa';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    BEGIN
+        INSERT INTO product_images (product_id, url, width_px)
+        VALUES (v_product, 'https://example.com/d.jpg', 0);
+        RAISE EXCEPTION 'Se esperaba un error de ancho no positivo';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    BEGIN
+        INSERT INTO product_images (product_id, url, height_px)
+        VALUES (v_product, 'https://example.com/e.jpg', -1);
+        RAISE EXCEPTION 'Se esperaba un error de alto no positivo';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    BEGIN
+        INSERT INTO product_images (product_id, url, mime_type)
+        VALUES (v_product, 'https://example.com/f.txt', 'text/plain');
+        RAISE EXCEPTION 'Se esperaba un error de MIME no image/*';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
     -- ------------------------------------------------------------------
-    -- Relaciones, revisiones y cascadas
+    -- Revisiones: snapshot objeto y changed_fields no vacío/sin NULL
     -- ------------------------------------------------------------------
-    INSERT INTO product_tags (product_id, tag_id) VALUES (v_product, v_tag);
     INSERT INTO product_revisions (product_id, snapshot, changed_fields)
     VALUES (v_product, '{}'::jsonb, ARRAY['name']);
 
-    INSERT INTO products (slug, name, price_cents)
-    VALUES ('catalog-test-2', 'Producto 2', 2000)
-    RETURNING id INTO v_product2;
+    BEGIN
+        INSERT INTO product_revisions (product_id, snapshot, changed_fields)
+        VALUES (v_product, '1'::jsonb, ARRAY['name']);
+        RAISE EXCEPTION 'Se esperaba un error de snapshot no objeto';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
 
-    INSERT INTO product_categories (product_id, category_id, is_primary)
-    VALUES (v_product2, v_category2, true);
+    BEGIN
+        INSERT INTO product_revisions (product_id, snapshot, changed_fields)
+        VALUES (v_product, '{}'::jsonb, '{}'::text[]);
+        RAISE EXCEPTION 'Se esperaba un error de changed_fields vacío';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
 
+    BEGIN
+        INSERT INTO product_revisions (product_id, snapshot, changed_fields)
+        VALUES (v_product, '{}'::jsonb, ARRAY['name', NULL]::text[]);
+        RAISE EXCEPTION 'Se esperaba un error de NULL en changed_fields';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- ------------------------------------------------------------------
+    -- Tags: relación y borrado en cascada sin borrar el producto
+    -- ------------------------------------------------------------------
+    INSERT INTO product_tags (product_id, tag_id) VALUES (v_product, v_tag);
+    INSERT INTO product_tags (product_id, tag_id) VALUES (v_product2, v_tag2);
+
+    DELETE FROM tags WHERE id = v_tag2;
+
+    SELECT count(*) INTO v_count FROM product_tags WHERE product_id = v_product2;
+    IF v_count <> 0 THEN
+        RAISE EXCEPTION 'Borrar un tag debería limpiar product_tags';
+    END IF;
+
+    SELECT count(*) INTO v_count FROM products WHERE id = v_product2;
+    IF v_count <> 1 THEN
+        RAISE EXCEPTION 'Borrar un tag no debe borrar el producto';
+    END IF;
+
+    -- ------------------------------------------------------------------
+    -- Borrar categoría primaria: caché NULL y relación eliminada
+    -- ------------------------------------------------------------------
+    DELETE FROM categories WHERE id = v_category2;
+
+    SELECT category_id INTO v_value FROM products WHERE id = v_product2;
+    IF v_value IS NOT NULL THEN
+        RAISE EXCEPTION 'category_id debería quedar NULL al borrar la categoría';
+    END IF;
+
+    SELECT count(*) INTO v_count FROM product_categories WHERE product_id = v_product2;
+    IF v_count <> 0 THEN
+        RAISE EXCEPTION 'La relación con la categoría debería desaparecer';
+    END IF;
+
+    -- ------------------------------------------------------------------
+    -- Borrar producto: cascada de imágenes, revisiones y tags
+    -- ------------------------------------------------------------------
     DELETE FROM products WHERE id = v_product;
 
     SELECT count(*) INTO v_count FROM product_images WHERE product_id = v_product;
@@ -158,20 +308,14 @@ BEGIN
     SELECT count(*) INTO v_count FROM product_tags WHERE product_id = v_product;
     IF v_count <> 0 THEN RAISE EXCEPTION 'Los tags no se borraron en cascada'; END IF;
 
-    SELECT count(*) INTO v_count FROM product_categories WHERE product_id = v_product;
-    IF v_count <> 0 THEN RAISE EXCEPTION 'Las categorías no se borraron en cascada'; END IF;
-
     -- Borrar marca deja brand_id NULL en el producto restante.
     DELETE FROM brands WHERE id = v_brand;
     SELECT brand_id INTO v_value FROM products WHERE id = v_product2;
     IF v_value IS NOT NULL THEN RAISE EXCEPTION 'brand_id debería quedar NULL'; END IF;
 
-    -- Borrar categoría deja category_id NULL y borra la relación.
-    DELETE FROM categories WHERE id = v_category2;
-    SELECT category_id INTO v_value FROM products WHERE id = v_product2;
-    IF v_value IS NOT NULL THEN RAISE EXCEPTION 'category_id debería quedar NULL'; END IF;
-
-    -- FK de categoría inválida.
+    -- ------------------------------------------------------------------
+    -- FK inválida de categoría
+    -- ------------------------------------------------------------------
     BEGIN
         INSERT INTO products (slug, name, price_cents, category_id)
         VALUES ('catalog-fk', 'FK inválida', 1000,

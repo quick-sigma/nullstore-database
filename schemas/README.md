@@ -68,14 +68,23 @@ fallback del sistema operativo descrito en `jobs/README.md`.
   **caché** mantenida por `product_categories_sync_primary` para filtros
   rápidos; la API debe escribir la primaria en `product_categories`, no
   directamente en `products.category_id`.
+- **Contrato de primaria:** el único parcial es inmediato, no `DEFERRABLE`.
+  Para reasignar, primero desmarcar la primaria actual y luego marcar la nueva,
+  en una transacción. Aplica igual a `product_images.is_primary`.
 - `product_images` permite una sola imagen primaria por producto (índice único
-  parcial). `product_revisions` es append-only y usa `bigserial`.
+  parcial); dimensiones desconocidas `NULL`, informadas `> 0`.
+- `product_revisions` es append-only, usa `bigserial`, `snapshot` debe ser un
+  objeto JSON y `changed_fields` no puede estar vacío ni contener `NULL`.
 - `products.category_id` y `products.brand_id` ya tienen FK con
   `ON DELETE SET NULL`.
 - Los triggers de `updated_at` de categorías/marcas y los de relaciones
   (`product_images`, `product_categories`, `product_tags`) se añaden en
   `0006_catalog_triggers.sql` (#3).
+- `categories_parent_check` solo bloquea la auto-referencia; los ciclos
+  profundos se validan con consulta recursiva en la aplicación.
 - Variantes e inventario quedan en #10, bloqueados por D1.
+
+Decisiones y trade-offs completos: `docs/adr/0005-catalog-relations.md`.
 
 ### Índices y búsqueda full-text
 
